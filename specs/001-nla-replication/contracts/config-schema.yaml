@@ -1,0 +1,82 @@
+# NLA Replication — Configuration Contract
+# This defines the schema for configs/default.yaml and all user-configurable settings.
+# All fields are required unless marked optional.
+
+# ─── Identity & Secrets ────────────────────────────────────────────────────────
+# Loaded from Kaggle Secrets (UserSecretsClient) at runtime — NEVER hardcoded.
+secrets:
+  hf_token: string          # Hugging Face Hub token (read/write)
+  hf_repo_id: string        # Target repo: "username/nla-replication"
+
+# ─── Models ────────────────────────────────────────────────────────────────────
+models:
+  target_model_id: string   # Extractor model HF Hub ID
+                            # Default: "Qwen/Qwen3.5-0.8B-Base"
+  av_model_id: string       # Verbalizer/Reconstructor base HF Hub ID
+                            # Default: "google/gemma-4-12b"
+  av_quantization: string   # "int8" | "bfloat16"  Default: "int8"
+  extraction_layer: int     # Layer index for activation extraction [0, 23]
+                            # Default: 16
+  ar_num_layers: int        # Number of AR layers (from AV base, first N layers)
+                            # Default: 16
+
+# ─── Storage Paths ─────────────────────────────────────────────────────────────
+storage:
+  shm_path: string          # High-speed storage root
+                            # Default: "/dev/shm"
+  models_dir: string        # Optional — defaults to {shm_path}/models
+  activations_dir: string   # Optional — defaults to {shm_path}/activations
+  checkpoints_dir: string   # Optional — defaults to {shm_path}/checkpoints
+  working_dir: string       # Persistent output dir
+                            # Default: "/kaggle/working"
+
+# ─── Data ──────────────────────────────────────────────────────────────────────
+data:
+  warmstart_dataset: string # HF Hub dataset ID for warm-start pairs
+                            # Default: "abisee/cnn_dailymail"
+  warmstart_dataset_config: string  # Dataset config name (e.g. "3.0.0")
+                            # Default: "3.0.0"
+  warmstart_size: int       # Number of training pairs for warm-start
+                            # Default: 40000
+  activation_corpus: string # HF Hub dataset ID for activation extraction
+                            # Default: "HuggingFaceFW/fineweb"
+  activation_corpus_name: string    # Subset name
+                            # Default: "sample-10BT"
+  corpus_size: int          # Number of sequences to extract activations from
+                            # Default: 50000
+  seq_len: int              # Maximum sequence length (tokens)
+                            # Default: 512
+  val_size: int             # Validation activation set size
+                            # Default: 1000
+
+# ─── Training — Phase 1 (Warm-Start) ──────────────────────────────────────────
+warmstart:
+  steps: int                # Gradient steps. Default: 5000
+  batch_size: int           # Batch size. Default: 32
+  lr_av: float              # AV learning rate. Default: 1e-5
+  lr_ar: float              # AR learning rate. Default: 1e-4
+  log_every_steps: int      # Log FVE/loss every N steps. Default: 500
+  checkpoint_every_steps: int  # Save checkpoint every N steps. Default: 1000
+  target_fve: float         # Minimum FVE to consider warm-start sufficient.
+                            # Default: 0.25
+
+# ─── Training — Phase 2 (Joint RL + Regression) ───────────────────────────────
+joint:
+  steps: int                # Gradient steps. Default: 20000
+  batch_size: int           # Batch size. Default: 16 (smaller than warm-start due to GRPO)
+  group_size: int           # GRPO group size G. Default: 4
+  lr_av: float              # AV LoRA learning rate. Default: 1e-5
+  lr_ar: float              # AR learning rate. Default: 1e-4
+  clip_eps: float           # PPO clip ratio ε. Default: 0.2
+  kl_beta: float            # KL regularization coefficient β. Default: 0.01
+  entropy_collapse_threshold: float  # Alert if AV entropy < this. Default: 0.5
+  kl_alert_threshold: float # Alert if KL > this. Default: 5.0
+  log_every_steps: int      # Log every N steps. Default: 250
+  checkpoint_every_steps: int  # Save checkpoint every N steps. Default: 1000
+  push_every_hours: float   # Push checkpoint to HF Hub every N hours. Default: 2.0
+
+# ─── Evaluation ────────────────────────────────────────────────────────────────
+evaluation:
+  num_samples: int          # Validation set size for FVE. Default: 1000
+  num_qualitative: int      # Number of qualitative triplets. Default: 20
+  generation_temperature: float  # Sampling temperature. Default: 1.0

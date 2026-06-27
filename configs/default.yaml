@@ -1,0 +1,62 @@
+# NLA Replication — Default Configuration
+# Schema: specs/001-nla-replication/contracts/config-schema.yaml
+# Secrets (HF_TOKEN, HF_REPO_ID) are loaded from Kaggle Secrets at runtime — NOT stored here.
+
+# ─── Models ────────────────────────────────────────────────────────────────────
+models:
+  target_model_id: "Qwen/Qwen3.5-0.8B-Base"
+  av_model_id: "google/gemma-4-12b"
+  av_quantization: "int8"
+  extraction_layer: 16
+  ar_num_layers: 16
+
+# ─── Storage Paths ─────────────────────────────────────────────────────────────
+storage:
+  shm_path: "/dev/shm"
+  working_dir: "/kaggle/working"
+  # Derived paths (auto-computed from shm_path if not set):
+  # models_dir: /dev/shm/models
+  # activations_dir: /dev/shm/activations
+  # checkpoints_dir: /dev/shm/checkpoints
+
+# ─── Data ──────────────────────────────────────────────────────────────────────
+data:
+  warmstart_dataset: "abisee/cnn_dailymail"
+  warmstart_dataset_config: "3.0.0"
+  warmstart_size: 40000
+  activation_corpus: "HuggingFaceFW/fineweb"
+  activation_corpus_name: "sample-10BT"
+  corpus_size: 50000
+  seq_len: 512
+  val_size: 1000
+
+# ─── Training — Phase 1 (Warm-Start) ──────────────────────────────────────────
+warmstart:
+  steps: 5000
+  batch_size: 32
+  lr_av: 1.0e-5
+  lr_ar: 1.0e-4
+  log_every_steps: 500
+  checkpoint_every_steps: 1000
+  target_fve: 0.25
+
+# ─── Training — Phase 2 (Joint RL + Regression) ───────────────────────────────
+joint:
+  steps: 20000
+  batch_size: 16
+  group_size: 4
+  lr_av: 1.0e-5
+  lr_ar: 1.0e-4
+  clip_eps: 0.2
+  kl_beta: 0.01
+  entropy_collapse_threshold: 0.5
+  kl_alert_threshold: 5.0
+  log_every_steps: 250
+  checkpoint_every_steps: 1000
+  push_every_hours: 2.0
+
+# ─── Evaluation ────────────────────────────────────────────────────────────────
+evaluation:
+  num_samples: 1000
+  num_qualitative: 20
+  generation_temperature: 1.0

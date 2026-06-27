@@ -1,0 +1,58 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+
+# JAX / ML artifacts — never commit large binaries
+*.safetensors
+*.npy
+*.npz
+*.ckpt
+*.pkl
+*.pt
+*.bin
+
+# /dev/shm paths (session-only storage — never on disk)
+/dev/shm/
+
+# Kaggle / Jupyter
+.kaggle/
+*.ipynb_checkpoints/
+.ipynb_checkpoints/
+
+# Credentials — never commit
+.env
+.env.*
+kaggle_secrets.json
+hf_token.txt
+*_token.txt
+
+# Test artifacts
+.pytest_cache/
+htmlcov/
+.coverage
+*.cover
+coverage.xml
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Activation shards and checkpoint dirs (large, session-ephemeral)
+activations/
+checkpoints/
