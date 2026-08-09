@@ -154,7 +154,9 @@ class Gemma4Model(nnx.Module):
             rngs = nnx.Rngs(0)
         self.cfg = cfg
         self.embed = nnx.Embed(cfg.vocab_size, cfg.d_model, rngs=rngs)
-        self.layers = [Gemma4Layer(cfg, i, rngs=rngs) for i in range(cfg.num_layers)]
+        # Use an NNX-aware container so layer parameters participate in the
+        # module pytree rather than being interpreted as static Python state.
+        self.layers = nnx.List([Gemma4Layer(cfg, i, rngs=rngs) for i in range(cfg.num_layers)])
         self.norm = Gemma4RMSNorm(cfg.d_model, cfg.rms_norm_eps, rngs=rngs)
 
     def __call__(self, input_ids: jnp.ndarray) -> list[jnp.ndarray]:

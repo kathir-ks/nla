@@ -42,15 +42,14 @@ class ActivationReconstructor(nnx.Module):
             logit_softcap=cfg.logit_softcap,
         )
         self.base = Gemma4Model(ar_cfg, rngs=rngs)
-        self.layers = self.base.layers  # expose for test assertions on layer count
         self.norm = self.base.norm
-        # Xavier-initialized affine head
-        limit = (6 / (cfg.d_model + target_d_model)) ** 0.5
-        key = jax.random.PRNGKey(42)
-        kernel = jax.random.uniform(key, (cfg.d_model, target_d_model), minval=-limit, maxval=limit)
-        bias = jnp.zeros(target_d_model)
         self.affine_head = nnx.Linear(cfg.d_model, target_d_model,
                                        use_bias=True, rngs=rngs)
+
+    @property
+    def layers(self):
+        """Expose AR layers for inspection without registering a duplicate graph edge."""
+        return self.base.layers
 
     def __call__(self, token_ids: jnp.ndarray) -> jnp.ndarray:
         """Forward pass.
@@ -64,5 +63,8 @@ class ActivationReconstructor(nnx.Module):
         hidden_states = self.base(token_ids)
         last_hidden = hidden_states[-1]          # (batch, seq_len, d_model)
         final_token = last_hidden[:, -1, :]      # (batch, d_model) — final-token state
-        final_normed = self.base.norm(final_token.reshape(1, 1, -1)).reshape(final_token.shape[0], -1)
+        # RMSNorm broadcasts over all leading dimensions.  Applying it directly
+        # preserves the batch dimension; reshaping to (1, 1, -1) previously
+        # flattened the batch and broke the norm's d_model-sized scale.
+        final_normed = self.base.norm(final_token)
         return self.affine_head(final_normed)    # (batch, target_d_model)

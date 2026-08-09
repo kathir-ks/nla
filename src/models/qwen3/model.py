@@ -6,14 +6,18 @@ Key design decisions:
   - Configurable via Qwen3Config dataclass to support unit-test-sized models
   - SwiGLU FFN matching Qwen3.5-0.8B architecture
 
-Architecture (production):
-  - 24 layers total, d_model=1024, num_q_heads=8, num_kv_heads=2, head_dim=64
+Architecture (production, verified against Qwen/Qwen3.5-0.8B-Base config.json):
+  - 24 layers total, d_model=1024, num_q_heads=8, num_kv_heads=2, head_dim=256
   - ffn_intermediate=3584, vocab_size=248320
-  - Alternating GatedDeltaNet (even layers) and GQA (odd layers)
+  - 3:1 hybrid layout (full_attention_interval=4): layers 3,7,11,15,19,23 use
+    gated full attention (GQA + partial RoPE + q/k-norm + output gate); the
+    remaining 18 layers (75%) use linear attention (Gated DeltaNet).
+  - RoPE: theta=10,000,000, partial_rotary_factor=0.25 (only 1/4 of head_dim
+    is rotated; the rest passes through unrotated).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import jax
@@ -29,24 +33,64 @@ class Qwen3Config:
     d_model: int = 1024
     num_q_heads: int = 8
     num_kv_heads: int = 2
-    head_dim: int = 64
+    head_dim: int = 256
     ffn_intermediate: int = 3584
     vocab_size: int = 248320
     rms_norm_eps: float = 1e-6
-    # Even-indexed layers use GatedDeltaNet; odd layers use standard GQA
-    use_delta_net_on_even: bool = True
+
+    # Hybrid attention layout: every full_attention_interval-th layer (1-indexed
+    # from the end of each block, i.e. layer i is full attention when
+    # (i + 1) % full_attention_interval == 0) uses gated full attention; the
+    # rest use linear attention (Gated DeltaNet). layer_types overrides this
+    # auto-derivation when explicitly provided (mirrors HF's `layer_types`).
+    full_attention_interval: int = 4
+    layer_types: Optional[list] = None
+
+    # RoPE (applied only to the full-attention layers)
+    rope_theta: float = 10_000_000.0
+    partial_rotary_factor: float = 0.25
+
+    # Full-attention output gate (Q projected to 2x width: query + gate)
+    attn_output_gate: bool = True
+
+    # Gated DeltaNet (linear attention) head configuration — independent of
+    # the full-attention GQA head config above.
+    linear_num_key_heads: int = 16
+    linear_num_value_heads: int = 16
+    linear_key_head_dim: int = 128
+    linear_value_head_dim: int = 128
+    linear_conv_kernel_dim: int = 4
+
+    def __post_init__(self):
+        if self.layer_types is None:
+            self.layer_types = [
+                "full_attention" if (i + 1) % self.full_attention_interval == 0 else "linear_attention"
+                for i in range(self.num_layers)
+            ]
 
 
 class RMSNorm(nnx.Module):
+    """Zero-centered RMSNorm: output = normalize(x) * (1 + weight).
+
+    Matches Qwen3NextRMSNorm/Qwen3_5RMSNorm exactly (weight is zero-initialized
+    and the norm output is scaled by `1 + weight`, not `weight` directly) —
+    verified against the real forward() source, not assumed from style
+    convention. This applies to the final norm and the two per-layer norms;
+    it does NOT apply to the gated norm at the end of Gated DeltaNet, which
+    HF implements as plain `weight * x` (see RMSNormGated in attention.py).
+    """
+
     def __init__(self, d_model: int, eps: float = 1e-6, rngs: nnx.Rngs = None):
         if rngs is None:
             rngs = nnx.Rngs(0)
         self.eps = eps
-        self.weight = nnx.Param(jnp.ones(d_model))
+        self.weight = nnx.Param(jnp.zeros(d_model))
 
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
-        norm = jnp.sqrt(jnp.mean(x ** 2, axis=-1, keepdims=True) + self.eps)
-        return x / norm * self.weight.value
+        input_dtype = x.dtype
+        x32 = x.astype(jnp.float32)
+        norm = jnp.sqrt(jnp.mean(x32 ** 2, axis=-1, keepdims=True) + self.eps)
+        return (x32 / norm * (1.0 + self.weight.value)).astype(input_dtype)
 
 
 class SwiGLUFFN(nnx.Module):
@@ -67,15 +111,30 @@ class Qwen3Layer(nnx.Module):
     def __init__(self, cfg: Qwen3Config, layer_idx: int, rngs: nnx.Rngs = None):
         if rngs is None:
             rngs = nnx.Rngs(0)
-        use_delta = cfg.use_delta_net_on_even and (layer_idx % 2 == 0)
-        attn_cls = GatedDeltaNetAttention if use_delta else GQAAttention
-        self.attn = attn_cls(
-            d_model=cfg.d_model,
-            num_q_heads=cfg.num_q_heads,
-            num_kv_heads=cfg.num_kv_heads,
-            head_dim=cfg.head_dim,
-            rngs=rngs,
-        )
+        self.block_type = cfg.layer_types[layer_idx]
+        if self.block_type == "full_attention":
+            self.attn = GQAAttention(
+                d_model=cfg.d_model,
+                num_q_heads=cfg.num_q_heads,
+                num_kv_heads=cfg.num_kv_heads,
+                head_dim=cfg.head_dim,
+                rope_theta=cfg.rope_theta,
+                partial_rotary_factor=cfg.partial_rotary_factor,
+                rms_norm_eps=cfg.rms_norm_eps,
+                output_gate=cfg.attn_output_gate,
+                rngs=rngs,
+            )
+        else:
+            self.attn = GatedDeltaNetAttention(
+                d_model=cfg.d_model,
+                num_k_heads=cfg.linear_num_key_heads,
+                num_v_heads=cfg.linear_num_value_heads,
+                head_k_dim=cfg.linear_key_head_dim,
+                head_v_dim=cfg.linear_value_head_dim,
+                conv_kernel_size=cfg.linear_conv_kernel_dim,
+                rms_norm_eps=cfg.rms_norm_eps,
+                rngs=rngs,
+            )
         self.ffn = SwiGLUFFN(cfg.d_model, cfg.ffn_intermediate, rngs=rngs)
         self.norm1 = RMSNorm(cfg.d_model, cfg.rms_norm_eps, rngs=rngs)
         self.norm2 = RMSNorm(cfg.d_model, cfg.rms_norm_eps, rngs=rngs)
@@ -100,7 +159,10 @@ class Qwen3Model(nnx.Module):
             rngs = nnx.Rngs(0)
         self.cfg = cfg
         self.embed = nnx.Embed(cfg.vocab_size, cfg.d_model, rngs=rngs)
-        self.layers = [Qwen3Layer(cfg, i, rngs=rngs) for i in range(cfg.num_layers)]
+        # NNX tracks child modules through its container types.  A plain Python
+        # list is treated as static state in Flax >= 0.12 and fails as soon as
+        # the list contains parameter arrays.
+        self.layers = nnx.List([Qwen3Layer(cfg, i, rngs=rngs) for i in range(cfg.num_layers)])
         self.norm = RMSNorm(cfg.d_model, cfg.rms_norm_eps, rngs=rngs)
 
     def __call__(self, input_ids: jnp.ndarray) -> list[jnp.ndarray]:

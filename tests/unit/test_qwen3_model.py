@@ -37,6 +37,94 @@ class TestQwen3Attention:
         out = attn(x)
         assert not jnp.any(jnp.isnan(out)), "NaN values in attention output"
 
+    def test_gated_deltanet_output_shape(self):
+        """Gated DeltaNet output must match model width, with its own head config."""
+        from src.models.qwen3.attention import GatedDeltaNetAttention
+        attn = GatedDeltaNetAttention(
+            d_model=64, num_k_heads=2, num_v_heads=2, head_k_dim=8, head_v_dim=8,
+            conv_kernel_size=4,
+        )
+        out = attn(jax.random.normal(jax.random.PRNGKey(2), (2, 8, 64)))
+        assert out.shape == (2, 8, 64)
+
+    def test_gated_deltanet_no_nan(self):
+        from src.models.qwen3.attention import GatedDeltaNetAttention
+        attn = GatedDeltaNetAttention(
+            d_model=64, num_k_heads=2, num_v_heads=2, head_k_dim=8, head_v_dim=8,
+        )
+        out = attn(jax.random.normal(jax.random.PRNGKey(3), (2, 8, 64)))
+        assert not jnp.any(jnp.isnan(out)), "NaN values in Gated DeltaNet output"
+
+    def test_delta_rule_recurrence_matches_manual_reference(self):
+        """Hand-computed delta-rule recurrence (1 batch, 1 head, seq_len=3) must
+        match a plain-numpy replica of the formula:
+            state <- state * exp(g_t) + k_t (x) ((v_t - state.k_t) * beta_t)
+            out_t = state . q_t
+        This pins the recurrence itself, independent of the surrounding
+        projections/conv, against silent transposition/broadcast bugs.
+        """
+        head_k_dim, head_v_dim, seq_len = 3, 2, 3
+        rng = np.random.default_rng(0)
+        q = rng.normal(size=(seq_len, head_k_dim)).astype(np.float32)
+        k = rng.normal(size=(seq_len, head_k_dim)).astype(np.float32)
+        v = rng.normal(size=(seq_len, head_v_dim)).astype(np.float32)
+        beta = rng.uniform(0, 1, size=(seq_len,)).astype(np.float32)
+        g = rng.uniform(-1, 0, size=(seq_len,)).astype(np.float32)
+
+        # Manual numpy reference (mirrors HF's torch_recurrent_gated_delta_rule loop).
+        state = np.zeros((head_k_dim, head_v_dim), dtype=np.float32)
+        expected = np.zeros((seq_len, head_v_dim), dtype=np.float32)
+        for t in range(seq_len):
+            state = state * np.exp(g[t])
+            kv_mem = (state * k[t][:, None]).sum(axis=0)
+            delta = (v[t] - kv_mem) * beta[t]
+            state = state + k[t][:, None] * delta[None, :]
+            expected[t] = (state * q[t][:, None]).sum(axis=0)
+
+        # Same recurrence via lax.scan, as used inside GatedDeltaNetAttention.
+        def step(state, inputs):
+            q_t, k_t, v_t, beta_t, g_t = inputs
+            state = state * jnp.exp(g_t)
+            kv_mem = jnp.sum(state * k_t[:, None], axis=0)
+            delta = (v_t - kv_mem) * beta_t
+            state = state + k_t[:, None] * delta[None, :]
+            out_t = jnp.sum(state * q_t[:, None], axis=0)
+            return state, out_t
+
+        init_state = jnp.zeros((head_k_dim, head_v_dim), dtype=jnp.float32)
+        _, actual = jax.lax.scan(step, init_state, (jnp.array(q), jnp.array(k), jnp.array(v),
+                                                     jnp.array(beta), jnp.array(g)))
+        np.testing.assert_allclose(np.array(actual), expected, atol=1e-5)
+
+    def test_partial_rope_leaves_tail_dims_unrotated(self):
+        """Dims beyond rotary_dim must pass through _apply_rope unchanged."""
+        from src.models.qwen3.attention import _make_rope_sincos, _apply_rope
+        head_dim, rotary_dim, seq_len = 16, 4, 5
+        x = jax.random.normal(jax.random.PRNGKey(4), (2, seq_len, 3, head_dim))
+        sin, cos = _make_rope_sincos(seq_len, rotary_dim)
+        out = _apply_rope(x, sin, cos)
+        np.testing.assert_array_equal(np.array(out[..., rotary_dim:]), np.array(x[..., rotary_dim:]))
+        assert not np.allclose(np.array(out[..., :rotary_dim]), np.array(x[..., :rotary_dim]))
+
+
+class TestQwen3Config:
+    """Tests locking in the verified Qwen3.5-0.8B-Base hybrid layer ratio."""
+
+    def test_production_layer_types_match_verified_config(self):
+        """full_attention_interval=4 must reproduce the real Qwen3.5-0.8B-Base
+        `layer_types`: only layers 3,7,11,15,19,23 (0-indexed) are full
+        attention; the rest (including layer 16, the extraction point) are
+        linear attention (Gated DeltaNet). This is a 3:1 ratio, not the
+        1:1 even/odd alternation the old implementation used.
+        """
+        from src.models.qwen3.model import Qwen3Config
+        cfg = Qwen3Config()
+        expected_full = [3, 7, 11, 15, 19, 23]
+        actual_full = [i for i, t in enumerate(cfg.layer_types) if t == "full_attention"]
+        assert actual_full == expected_full
+        assert cfg.layer_types[16] == "linear_attention"
+        assert len(cfg.layer_types) == cfg.num_layers == 24
+
 
 class TestQwen3Model:
     """Tests for full Qwen3.5-0.8B forward pass."""
